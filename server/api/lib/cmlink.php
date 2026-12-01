@@ -2,16 +2,13 @@
 declare(strict_types=1);
 
 // 교적 관리(ch-manage)와의 연결. 재정은 교적이 같은 DB 에 설치되어 있어야 동작한다.
-// 교적의 표는 읽기만 한다. (예외: 통합 로그인의 1회용 입장권 삭제 — 이후 단계에서 추가)
+// 교적의 표는 읽기만 한다. 계정·로그인은 raju-auth(lib/rajuauth.php)가 맡는다.
 
-/** 이 번호보다 낮은 교적(ch-manage)에는 설치하지 않는다 */
-const FM_MIN_CM_SCHEMA = 6;
-/** 이 번호 이상이면 교적에 '재정 열기'용 입장권 표(sso_tickets)가 있다. (낮아도 재정은 쓸 수 있고, 입장권 로그인만 안 된다.) */
-const FM_CM_SSO_SCHEMA = 7;
+/** 이 번호보다 낮은 교적(ch-manage)에는 설치하지 않는다 (9: 통합 로그인 raju-auth 로 바뀐 교적) */
+const FM_MIN_CM_SCHEMA = 9;
 
 /** 재정이 읽는 교적 표와 열. 하나라도 없으면 교적 구조가 달라진 것이므로 연결을 막고 이유를 알려 준다. */
 const FM_CM_REQUIRED = [
-    'users' => ['id', 'login_id', 'password_hash', 'name', 'person_id', 'status', 'grade', 'is_super', 'session_epoch', 'must_change_password', 'is_demo'],
     'people' => ['id', 'name', 'birth_date', 'gender', 'phone', 'address_zip', 'address1', 'address2', 'category_id', 'name_note', 'purged_on'],
     'households' => ['id', 'no'],
     'household_members' => ['household_id', 'person_id', 'relation'],
@@ -34,7 +31,7 @@ function fm_cm_check(PDO $pdo, string $cmPrefix, string $myPrefix): array
     $st->execute([str_replace(['_', '%'], ['\\_', '\\%'], $cmPrefix) . '%']);
     $have = [];
     foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) $have[$r['t']][$r['c']] = true;
-    if (empty($have[$cmPrefix . 'users']) || empty($have[$cmPrefix . 'people'])) {
+    if (empty($have[$cmPrefix . 'people'])) {
         return $fail('not_installed', "이 데이터베이스에서 교적 관리('{$cmPrefix}' 로 시작하는 표)를 찾지 못했어요. 재정은 교적 관리가 같은 데이터베이스에 먼저 설치되어 있어야 해요.");
     }
     foreach (FM_CM_REQUIRED as $table => $cols) {

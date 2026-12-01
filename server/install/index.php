@@ -1,8 +1,9 @@
 <?php
 declare(strict_types=1);
 
-// 설치 마법사. 브라우저에서 /install/ 에 들어와 DB 정보, 주민등록번호 방식, 재정 관리자 확인만 하면 설치가 끝난다.
-// 재정은 교적 관리(ch-manage)가 같은 DB 에 먼저 설치되어 있어야 한다. (교적이 없으면 2단계에서 멈춘다.)
+// 설치 마법사. 브라우저에서 /install/ 에 들어와 DB 정보, 주민등록번호 방식, 통합 로그인(raju-auth) 연결만 입력하면 설치가 끝난다.
+// 재정은 교적 관리(ch-manage)와 통합 로그인(raju-auth)이 같은 DB 에 먼저 설치되어 있어야 한다.
+// 계정은 raju-auth 가 맡으므로 관리자 계정을 만들지 않는다. 재정 관리자는 raju-auth 의 재정 책임자(최고관리자 포함)다.
 // 설치가 끝나면 data/config.php 가 생기고, 그 뒤로 이 화면은 "이미 설치됨"만 보여준다.
 
 define('FM_ROOT', dirname(__DIR__));
@@ -10,6 +11,7 @@ define('FM_DATA', FM_ROOT . '/data');
 require FM_ROOT . '/api/lib/paths.php';
 require FM_ROOT . '/api/lib/migrate.php';
 require FM_ROOT . '/api/lib/cmlink.php';
+require FM_ROOT . '/api/lib/rajuauth.php';
 require __DIR__ . '/finalize.php';
 
 ini_set('display_errors', '0');
@@ -25,7 +27,7 @@ function h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES,
 
 function page(string $title, string $content, int $step = 0): never
 {
-    $steps = ['환경 점검', '데이터베이스', '교회 · 주민번호', '재정 관리자', '완료'];
+    $steps = ['환경 점검', '데이터베이스', '교회 · 주민번호', '통합 로그인', '완료'];
     echo '<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>' . h($title) . ' · fin-manage 설치</title><style>
 :root{--accent:#2b3e95;--ink:#17202a;--muted:#5b6678;--line:#e1e7f5;--line2:#d5ddf0;--bg:#f3f6ff}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 "Noto Sans KR","Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif}
@@ -74,16 +76,45 @@ if (is_file(FM_DATA . '/config.php')) {
     $cfg = require FM_DATA . '/config.php';
     $migrated = 0;
     $migrateError = '';
+    $raForm = '';
+    $_SESSION['up_csrf'] ??= bin2hex(random_bytes(16));
+    $pdo0 = null;
     try {
-        $pdo0 = new PDO(fm_dsn($cfg['db']), $cfg['db']['user'], $cfg['db']['pass'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+        $pdo0 = new PDO(fm_dsn($cfg['db']), $cfg['db']['user'], $cfg['db']['pass'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]);
+        // raju-auth 를 찾지 못했을 때 앞글자·주소를 고쳐 적는 양식
+        if ($_SERVER['REQUEST_METHOD'] === 'POST' && hash_equals($_SESSION['up_csrf'], (string)($_POST['csrf'] ?? '')) && ($_POST['act'] ?? '') === 'raju') {
+            $ap = trim((string)($_POST['au_prefix'] ?? 'au_'));
+            $au = trim((string)($_POST['auth_url'] ?? '/auth'));
+            if (valid_prefix($ap) && RajuAuthClient::isSafePath($au)) fm_ra_save_settings($pdo0, $cfg['prefix'], $ap, $au);
+        }
         $migrated = run_migrations($pdo0, $cfg['prefix'], FM_ROOT . '/migrations');
+        $ra = fm_ra_settings($pdo0, $cfg['prefix']);
+        if (fm_ra_problem($pdo0, $ra['prefix']) === '') {
+            // 재정을 통합 로그인 프로그램 목록에 등록(주소·버전)하고, 처음 한 번 재정 사용 승인·관리자를 사용 허가로 옮긴다.
+            fm_ra_register($pdo0, $ra['prefix'], $base);
+            fm_ra_link_accounts($pdo0, $cfg['prefix'], $cfg['cm_prefix'], $ra['prefix']);
+            if ($pdo0->query("SELECT v FROM `{$cfg['prefix']}meta` WHERE k = 'raju_grants_copied'")->fetchColumn() === false) {
+                fm_ra_copy_grants($pdo0, $cfg['prefix'], $ra['prefix']);
+                $pdo0->prepare("INSERT INTO `{$cfg['prefix']}meta` (k, v) VALUES ('raju_grants_copied', ?)")->execute([json_encode(date('c'))]);
+            }
+        }
     } catch (Throwable $e) {
-        $migrateError = '데이터베이스를 새 버전으로 바꾸지 못했어요. (' . h(preg_replace('/\s+/', ' ', mb_substr($e->getMessage(), 0, 160))) . ')';
+        $migrateError = '데이터베이스를 새 버전으로 바꾸지 못했어요. (' . h(preg_replace('/\s+/', ' ', mb_substr($e->getMessage(), 0, 200))) . ')';
+        if ($pdo0) {
+            $ra = fm_ra_settings($pdo0, $cfg['prefix']);
+            if (fm_ra_problem($pdo0, $ra['prefix']) !== '') {
+                $raForm = '<form method="post"><input type="hidden" name="csrf" value="' . h($_SESSION['up_csrf']) . '"><input type="hidden" name="act" value="raju">'
+                    . '<p class="sub">raju-auth 를 먼저 설치(또는 새 버전으로 올림)하고 이 화면을 다시 여세요. 앞글자나 주소가 기본값과 다르면 고쳐 적어 주세요.</p>'
+                    . '<div class="grid"><div class="row"><label for="au_prefix">raju-auth 표 앞글자</label><input id="au_prefix" type="text" name="au_prefix" value="' . h($ra['prefix']) . '"></div>'
+                    . '<div class="row"><label for="auth_url">raju-auth 주소</label><input id="auth_url" type="text" name="auth_url" value="' . h($ra['url']) . '"></div></div>'
+                    . '<div class="actions"><span></span><button class="btn p" type="submit">다시 확인</button></div></form>';
+            }
+        }
     }
     page('이미 설치됨',
         ($fixed ? '<div class="ok">새 버전의 화면 파일 ' . $fixed . '개를 이 폴더에 맞게 마무리했어요.</div>' : '')
         . ($migrated ? '<div class="ok">데이터베이스를 새 버전으로 바꿨어요. (변경 ' . $migrated . '건)</div>' : '')
-        . ($migrateError !== '' ? '<div class="err" role="alert">' . $migrateError . '</div>' : '')
+        . ($migrateError !== '' ? '<div class="err" role="alert">' . $migrateError . '</div>' . $raForm : '')
         . '<h1>이미 설치되어 있어요</h1><p class="sub">이 프로그램은 설치가 끝났습니다. 다시 설치하려면 서버의 <b>data/config.php</b> 를 지운 뒤 이 화면을 다시 여세요. (데이터베이스의 자료는 지워지지 않습니다.)</p><p><a class="btn p" href="' . h($base) . '/">프로그램으로 가기</a></p>');
 }
 
@@ -170,10 +201,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             elseif ($mode === 'keep' && !extension_loaded('openssl')) $error = '이 서버에는 OpenSSL 이 없어 암호화 보관을 쓸 수 없어요. 「보관하지 않음」을 고르거나 호스팅 설정에서 OpenSSL 을 켜 주세요.';
             else $S['step'] = 4;
         } elseif ($act === 'install') {
-            $login = trim((string)($_POST['login'] ?? ''));
-            $pw = (string)($_POST['pw'] ?? '');
-            $S['admin_form'] = ['login' => $login];
-            if ($login === '' || $pw === '') $error = '교적 관리의 최고관리자 아이디와 비밀번호를 입력해 주세요.';
+            $auPrefix = trim((string)($_POST['au_prefix'] ?? 'au_'));
+            $authUrl = rtrim(trim((string)($_POST['auth_url'] ?? '/auth')), '/');
+            $S['ra_form'] = ['au_prefix' => $auPrefix, 'auth_url' => $authUrl];
+            if (!valid_prefix($auPrefix)) $error = 'raju-auth 표 앞글자는 영문 소문자로 시작하고 밑줄(_)로 끝나게 써 주세요. 예: au_';
+            elseif (!RajuAuthClient::isSafePath($authUrl)) $error = 'raju-auth 주소는 / 로 시작하는 이 사이트 안의 주소로 써 주세요. 예: /auth';
             elseif (empty($S['db']) || empty($S['prefix']) || empty($S['cm_prefix']) || empty($S['rrn_mode'])) $error = '앞 단계 입력이 사라졌어요. 처음부터 다시 진행해 주세요.';
             else {
                 $pdo = null;
@@ -183,17 +215,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $cp = $S['cm_prefix'];
                     $pdo = connect($S['db']);
 
-                    // 교적의 최고관리자 계정으로 본인 확인. 재정 관리자는 교적 계정에서 정해진다.
-                    $st = $pdo->prepare("SELECT id, login_id, name, person_id, password_hash, status, is_super, is_demo FROM `{$cp}users` WHERE login_id = ?");
-                    $st->execute([$login]);
-                    $cu = $st->fetch();
-                    if (!$cu || !password_verify($pw, $cu['password_hash']) || $cu['status'] !== '사용' || (int)$cu['is_super'] !== 1 || (int)$cu['is_demo'] === 1) {
-                        throw new InvalidArgumentException('교적 관리의 최고관리자 아이디·비밀번호가 맞지 않아요. (교적 관리에 가입해 승인된 최고관리자 계정이어야 해요.)');
-                    }
+                    if (($why = fm_ra_problem($pdo, $auPrefix)) !== '') throw new InvalidArgumentException($why);
 
                     if (prefix_in_use($pdo, $p)) throw new RuntimeException('이미 같은 접두어의 표가 있어요. 2단계에서 다시 시도해 주세요.');
                     $created = true;
+                    $GLOBALS['fm_ra_install'] = ['prefix' => $auPrefix, 'url' => $authUrl];
+                    $GLOBALS['fm_cm_prefix'] = $cp;
                     run_migrations($pdo, $p, FM_ROOT . '/migrations');
+                    fm_ra_save_settings($pdo, $p, $auPrefix, $authUrl);
 
                     $mode = $S['rrn_mode'];
                     $pdo->prepare("UPDATE `{$p}settings` SET church = ?, rrn_mode = ? WHERE id = 1")
@@ -203,11 +232,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         ->execute([$y, "$y-01-01", "$y-12-31"]);
                     $pdo->prepare("INSERT INTO `{$p}meta` (k, v) VALUES ('installed_at', ?) ON DUPLICATE KEY UPDATE v = VALUES(v)")->execute([json_encode(date('c'))]);
 
-                    // 첫 재정 관리자 = 교적 최고관리자. 처음 설정을 도울 수 있게 '재정 담당' 역할도 함께 준다. (이후 승인 화면에서 바꿀 수 있다.)
-                    $pdo->prepare("INSERT INTO `{$p}access` (cm_user_id, login_id, name, person_id, status, is_admin, can_view_donors, reason, decided_at) VALUES (?,?,?,?, '사용', 1, 1, '설치 때 등록', NOW())")
-                        ->execute([$cu['id'], $cu['login_id'], $cu['name'], $cu['person_id']]);
-                    $aid = (int)$pdo->lastInsertId();
-                    $pdo->prepare("INSERT INTO `{$p}access_roles` (access_id, role) VALUES (?, '재정 담당')")->execute([$aid]);
+                    // 계정은 raju-auth 가 맡는다. 재정을 프로그램 목록에 등록하면 raju-auth 최고관리자가 재정 관리자로 바로 들어온다.
+                    fm_ra_register($pdo, $auPrefix, $base);
+                    $pdo->prepare("INSERT INTO `{$p}meta` (k, v) VALUES ('raju_grants_copied', ?)")->execute([json_encode(date('c'))]);
 
                     $config = ['db' => $S['db'], 'prefix' => $p, 'cm_prefix' => $cp, 'secret' => bin2hex(random_bytes(32)), 'installed_at' => date('c')];
                     if ($mode === 'keep') {
@@ -284,22 +311,23 @@ if ($step === 3) {
         . $opt('keep', 'A. 암호화해서 보관', '헌금자 화면에서 번호를 입력해 두면 영수증을 만들 때 자동으로 채워져요. 번호는 암호화되어 저장되고, 열쇠는 서버 설정 파일에만 있어요(백업 파일에는 들어가지 않아요). 발급할 때마다 사용 기록이 남아요.')
         . $opt('none', 'B. 보관하지 않음', '번호를 어디에도 저장하지 않아요. 영수증에는 생년월일 앞 6자리까지만 찍히고 뒷자리는 비워서, 받는 분이 직접 적어요.')
         . '<div class="hint">두 방식 중 하나를 꼭 골라야 다음으로 넘어가요.</div>'
-        . '<div class="actions"><button class="btn" type="submit" name="act" value="back" formnovalidate>이전</button><button class="btn p" type="submit">다음: 재정 관리자</button></div></form>', 3);
+        . '<div class="actions"><button class="btn" type="submit" name="act" value="back" formnovalidate>이전</button><button class="btn p" type="submit">다음: 통합 로그인</button></div></form>', 3);
 }
 
 if ($step === 4) {
-    $a = $S['admin_form'] ?? ['login' => ''];
-    page('재정 관리자', $err . '<h1>재정 관리자를 정해요</h1><p class="sub">재정 사용을 승인하고 역할을 정하는 첫 번째 관리자예요. <b>교적 관리의 최고관리자 계정</b>으로 본인 확인을 해 주세요. 비밀번호는 저장하지 않고 확인에만 써요.</p>'
+    $parent = substr($base, 0, (int)strrpos($base, '/'));
+    $r = $S['ra_form'] ?? ['au_prefix' => 'au_', 'auth_url' => $parent . '/auth'];
+    page('통합 로그인', $err . '<h1>통합 로그인(raju-auth)과 연결해요</h1><p class="sub">재정은 계정을 따로 두지 않고 <b>raju-auth</b> 로그인을 함께 씁니다. 설치한 뒤 raju-auth 의 최고관리자(또는 재정 책임자)로 들어오면 재정 관리자가 되고, 역할(재정 담당 …)은 재정 화면에서 정합니다. 다른 사람은 raju-auth 에서 재정 사용 허가를 받아야 합니다.</p>'
         . '<form method="post" autocomplete="off">' . csrf_field() . '<input type="hidden" name="act" value="install">'
-        . '<div class="grid"><div class="row"><label for="login">교적 아이디</label><input id="login" type="text" name="login" value="' . h($a['login']) . '" autocomplete="username"></div><div class="row"><label for="pw">교적 비밀번호</label><input id="pw" type="password" name="pw" autocomplete="current-password"></div></div>'
-        . '<div class="hint">이후 다른 사람의 재정 사용은 교적 계정으로 로그인한 뒤 신청하고, 이 관리자가 승인해요.</div>'
+        . '<div class="grid"><div class="row"><label for="au_prefix">raju-auth 표 앞글자</label><input id="au_prefix" type="text" name="au_prefix" value="' . h($r['au_prefix']) . '"><div class="hint">raju-auth 설치 때 정한 값 (기본 au_)</div></div>'
+        . '<div class="row"><label for="auth_url">raju-auth 주소</label><input id="auth_url" type="text" name="auth_url" value="' . h($r['auth_url']) . '"><div class="hint">예: /auth</div></div></div>'
         . '<div class="actions"><button class="btn" type="submit" name="act" value="back" formnovalidate>이전</button><button class="btn p" type="submit">설치하기</button></div></form>', 4);
 }
 
 // 5단계: 완료
 $key = $S['rrn_key_shown'] ?? null;
 unset($_SESSION['inst']);
-page('완료', '<h1>설치가 끝났어요</h1><div class="ok">재정 표를 만들고 재정 관리자를 등록했어요.</div>'
+page('완료', '<h1>설치가 끝났어요</h1><div class="ok">재정 표를 만들고 통합 로그인과 연결했어요.</div>'
     . ($key ? '<div class="warn"><b>주민등록번호 암호화 열쇠</b>예요. 이 화면에서만 보여 드려요. 안전한 곳에 따로 적어 두세요. 서버가 바뀌거나 설정 파일을 잃으면 이 열쇠 없이는 저장된 번호를 풀 수 없어요.<code class="key">' . h($key) . '</code></div>' : '')
-    . '<p class="sub">이제 교적 관리와 같은 아이디·비밀번호로 로그인하세요. 보안을 위해 이 설치 화면은 앞으로 열리지 않아요.</p>'
+    . '<p class="sub">재정을 raju-auth 프로그램 목록에 등록했어요. raju-auth 최고관리자 계정으로 들어와 <b>설정 › 재정 역할</b>에서 자신과 담당자의 역할(재정 담당 등)을 정해 주세요. 다른 사람은 raju-auth 에서 재정 사용 허가를 먼저 받아야 합니다.</p>'
     . '<p><a class="btn p" href="' . h($base) . '/">프로그램으로 가기</a></p>');

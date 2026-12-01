@@ -1,7 +1,8 @@
-// 로그인 상태와 서버 호출. 계정은 교적 관리와 같은 것을 쓰고(통합 로그인), 재정 사용 승인은 서버가 따로 관리한다.
+// 로그인 상태와 서버 호출. 로그인·계정·재정 사용 허가는 통합 로그인(raju-auth)이 맡고, 재정은 역할만 관리한다.
+// 로그인이 필요하면 서버가 알려 준 raju-auth 주소로 보낸다.
 import { hrefTo } from './paths';
 
-export type AccountState = 'active' | 'pending' | 'none' | 'suspended' | 'nolink' | 'must_change';
+export type AccountState = 'active' | 'pending' | 'suspended' | 'nolink';
 
 export type Me = {
 	state: AccountState;
@@ -10,13 +11,14 @@ export type Me = {
 	access: { status: string; isAdmin: boolean; roles: string[]; canViewDonors: boolean; requestedAt: string } | null;
 };
 
-type MePayload = { church: string; contact?: { phone: string; address: string; officer: string; email: string }; policyVersion?: string; ocrEnabled?: boolean; csrf: string; me: Me | null; links?: { cm: string; dm: string }; demoAvailable?: boolean };
+type MePayload = { church: string; contact?: { phone: string; address: string; officer: string; email: string }; policyVersion?: string; ocrEnabled?: boolean; csrf: string; me: Me | null; links?: { cm: string; dm: string }; loginUrl?: string; authHome?: string; passwordUrl?: string };
 
 export class ApiError extends Error {
 	constructor(
 		public code: string,
 		message: string,
-		public status: number
+		public status: number,
+		public url = ''
 	) {
 		super(message);
 	}
@@ -30,7 +32,9 @@ class Auth {
 	ocrEnabled = $state(false);
 	me = $state<Me | null>(null);
 	links = $state<{ cm: string; dm: string }>({ cm: '', dm: '' });
-	demoAvailable = $state(false);
+	loginUrl = '';
+	authHome = $state('');
+	passwordUrl = $state('');
 	netError = $state('');
 	notInstalled = $state(false);
 	private csrf = '';
@@ -48,7 +52,7 @@ class Auth {
 		} catch {
 			throw new ApiError('network', '서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.', 0);
 		}
-		let json: { ok: boolean; data?: T; error?: { code: string; message: string } } | null = null;
+		let json: { ok: boolean; data?: T; error?: { code: string; message: string; url?: string } } | null = null;
 		try {
 			json = await res.json();
 		} catch {
@@ -56,9 +60,9 @@ class Auth {
 		}
 		if (!json) throw new ApiError('bad_response', '서버 응답을 읽지 못했습니다. (' + res.status + ')', res.status);
 		if (!json.ok) {
-			// 로그인이 풀렸으면 화면도 로그인으로 돌린다
-			if (res.status === 401 && path !== '/auth/login') this.me = null;
-			throw new ApiError(json.error?.code ?? 'error', json.error?.message ?? '요청을 처리하지 못했습니다.', res.status);
+			// 로그인이 끝났거나 비밀번호를 다시 확인해야 하면(401 + 주소) 통합 로그인으로 보낸다
+			if (res.status === 401 && json.error?.url) this.goLogin(json.error.url);
+			throw new ApiError(json.error?.code ?? 'error', json.error?.message ?? '요청을 처리하지 못했습니다.', res.status, json.error?.url ?? '');
 		}
 		return json.data as T;
 	}
@@ -71,7 +75,19 @@ class Auth {
 		this.csrf = p.csrf;
 		this.me = p.me;
 		if (p.links) this.links = p.links;
-		this.demoAvailable = !!p.demoAvailable;
+		if (p.loginUrl) this.loginUrl = p.loginUrl;
+		if (p.authHome) this.authHome = p.authHome;
+		if (p.passwordUrl) this.passwordUrl = p.passwordUrl;
+	}
+
+	/** 통합 로그인으로 보낸다. 로그인을 마치면 지금 보던 화면으로 돌아온다. demo 면 체험 계정 안내를 보여 준다. */
+	goLogin(url = this.loginUrl, demo = false) {
+		if (!url) return;
+		this.me = null;
+		const u = new URL(url, location.href);
+		if (u.searchParams.has('return') && !demo) u.searchParams.set('return', location.pathname + location.search);
+		if (demo) u.searchParams.set('demo', '1');
+		location.assign(u.toString());
 	}
 
 	async init() {
@@ -90,26 +106,16 @@ class Auth {
 		}
 	}
 
-	async login(loginId: string, password: string) {
-		const r = await this.api<{ csrf: string; me: Me }>('POST', '/auth/login', { loginId, password });
-		this.csrf = r.csrf;
-		this.me = r.me;
-	}
-
-	/** 교적의 '재정 열기'에서 넘어온 1회용 입장권으로 로그인 */
-	async ssoLogin(ticket: string) {
-		const r = await this.api<{ csrf: string; me: Me }>('POST', '/auth/sso', { ticket });
-		this.csrf = r.csrf;
-		this.me = r.me;
-	}
-
+	/** 재정에서 로그아웃하고, 통합 로그인에서도 로그아웃한다(모든 프로그램). */
 	async logout() {
+		let url = '';
 		try {
-			await this.api('POST', '/auth/logout');
+			url = (await this.api<{ url: string }>('POST', '/auth/logout')).url;
 		} catch {
 			/* 이미 로그아웃된 경우 */
 		}
-		await this.refresh();
+		this.me = null;
+		if (url) location.assign(url);
 	}
 
 	/** 로그인 상태와 새 CSRF 토큰을 다시 받는다 */
@@ -145,11 +151,6 @@ class Auth {
 		await this.api('POST', '/auth/reconfirm', { password });
 		this.reconfirmOpen = false;
 		this.reconfirmDone?.(true);
-	}
-
-	async requestAccess(reason: string) {
-		await this.api('POST', '/auth/request-access', { reason });
-		await this.refresh();
 	}
 }
 

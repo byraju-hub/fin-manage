@@ -1,12 +1,14 @@
 <?php
 declare(strict_types=1);
 
-// 통합 로그인: 계정과 비밀번호는 교적(cm_users)이 주인이다. 재정에는 가입도 비밀번호도 없다.
-// 재정이 따로 정하는 것은 "이 교적 계정이 재정을 써도 되는가"(fm_access)와 역할(fm_access_roles)뿐이다.
+// 통합 로그인: 계정·비밀번호·재정 사용 허가는 raju-auth 가 맡는다. 재정에는 로그인 화면이 없다.
+// 재정이 정하는 것은 역할(fm_access_roles)과 개인별 헌금 열람(fm_access.can_view_donors)이다.
+// 재정 관리자 = raju-auth 의 재정 책임자(최고관리자 포함). 관리자라고 해서 개인별 헌금이 자동으로 보이지는 않는다.
+// 30분 동안 쓰지 않으면 비밀번호를 다시 묻는 것은 raju-auth 의 보안 수준 2가 맡는다.
 //
-// 상태(state): active 사용 / pending 승인 대기 / none 신청 전 / suspended 정지 / nolink 교인과 연결 안 됨 / must_change 교적에서 비밀번호를 바꿔야 함
+// 상태(state): active 사용 / pending 역할 지정 대기 / suspended 정지 / nolink 교인과 연결 안 됨
 
-const SESSION_IDLE_SECONDS = 30 * 60; // 30분 동안 쓰지 않으면 로그아웃
+const SESSION_LIFETIME_SECONDS = 12 * 3600; // 재정 세션 파일 보관 시간. 실제 로그인 유지는 raju-auth 가 정한다.
 const FM_ROLES = ['재정 담당', '재정위원장', '담임목사', '계수 위원', '감사', '열람'];
 const FM_DONOR_ROLES = ['재정 담당', '재정위원장', '담임목사', '감사']; // 개인별 헌금 열람 스위치를 켤 수 있는 역할 (열람·계수 위원은 불가)
 
@@ -19,7 +21,7 @@ function session_boot(): void
     $dir = FM_DATA . '/sessions';
     if (!is_dir($dir)) @mkdir($dir, 0700, true);
     if (is_dir($dir) && is_writable($dir)) session_save_path($dir);
-    ini_set('session.gc_maxlifetime', (string)(SESSION_IDLE_SECONDS * 4));
+    ini_set('session.gc_maxlifetime', (string)SESSION_LIFETIME_SECONDS);
     session_name('fm_sid');
     session_set_cookie_params([
         'lifetime' => 0,
@@ -29,10 +31,6 @@ function session_boot(): void
         'samesite' => 'Lax',
     ]);
     session_start();
-    if (isset($_SESSION['cm_uid'], $_SESSION['seen']) && time() - (int)$_SESSION['seen'] > SESSION_IDLE_SECONDS) {
-        $_SESSION = [];
-    }
-    if (isset($_SESSION['cm_uid'])) $_SESSION['seen'] = time();
 }
 
 function csrf_token(): string
@@ -66,8 +64,17 @@ function verify_csrf(): void
     }
 }
 
+/** 로그인이 안 되었을 때 raju-auth 가 알려 준 이유와 보낼 주소 */
+function auth_failure(?array $set = null): ?array
+{
+    static $f = null;
+    if ($set !== null) $f = $set;
+    return $f;
+}
+
 /**
- * 로그인한 교적 계정과 재정 사용 정보. 교적 계정이 정지되었거나, 비밀번호를 바꿔 세션 번호가 달라졌으면 로그아웃시킨다.
+ * 로그인한 계정과 재정 사용 정보. 요청마다 raju-auth 에 "지금도 로그인되어 있고 재정을 써도 되는가"를 확인한다.
+ * 'cm' 은 사람 정보(raju-auth 계정 번호·아이디·이름·교적 교인 번호)다.
  * @return array{cm: array<string, mixed>, access: ?array<string, mixed>, roles: string[], state: string}|null
  */
 function current_account(bool $fresh = false): ?array
@@ -76,20 +83,18 @@ function current_account(bool $fresh = false): ?array
     if ($fresh) $a = false; // 로그인 직후처럼 같은 요청 안에서 계정이 바뀐 경우 다시 읽는다
     if ($a !== false) return $a;
     session_boot();
-    $id = $_SESSION['cm_uid'] ?? null;
-    if (!$id) return $a = null;
-    $u = row('SELECT id, login_id, name, person_id, status, grade, is_super, session_epoch, must_change_password, is_demo FROM ' . cmt('users') . ' WHERE id = ?', [$id]);
-    $demo = $u && (int)$u['is_demo'] === 1 && $u['status'] === '사용'; // 교적의 체험 계정 → 재정 체험 모드
-    if (!$u || (!$demo && !cm_user_eligible($u))) {
-        unset($_SESSION['cm_uid'], $_SESSION['demo']);
+    $state = $_SESSION['raju_auth'] ?? null;
+    if (!is_array($state)) return $a = null;
+    $r = ra()->check($state, 0, fm_app_home());
+    if (!$r['ok']) {
+        auth_failure($r);
+        if ($r['reason'] === 'login' || $r['reason'] === 'forbidden') unset($_SESSION['raju_auth'], $_SESSION['demo'], $_SESSION['reconfirm_at']);
         return $a = null;
     }
-    // 교적에서 비밀번호를 바꾸면 그 전에 로그인한 재정 세션도 끝난다.
-    if ((int)($_SESSION['epoch'] ?? 0) !== (int)$u['session_epoch']) {
-        $_SESSION = [];
-        return $a = null;
-    }
-    if ($demo) {
+    $acct = $r['account'];
+    $pid = $acct['person_id'] !== null && val('SELECT 1 FROM ' . cmt('people') . ' WHERE id = ?', [$acct['person_id']]) ? $acct['person_id'] : null;
+    $u = ['id' => $acct['id'], 'login_id' => $acct['login_id'], 'name' => $acct['name'], 'person_id' => $pid, 'is_demo' => $acct['is_demo'] ? 1 : 0];
+    if ($acct['is_demo']) { // 통합 로그인의 체험 계정 → 재정 체험 모드
         fm_demo_on(true); // 이 요청의 모든 질의는 가짜 자료 표를 본다
         demo_ensure();
         $_SESSION['demo'] = 1;
@@ -97,25 +102,44 @@ function current_account(bool $fresh = false): ?array
     }
     unset($_SESSION['demo']);
     fm_demo_on(false);
-    $acc = row('SELECT * FROM ' . t('access') . ' WHERE cm_user_id = ?', [$u['id']]);
-    $roles = $acc ? array_column(rows('SELECT role FROM ' . t('access_roles') . ' WHERE access_id = ?', [$acc['id']]), 'role') : [];
+    $acc = access_for($u, (bool)$acct['is_manager']);
+    $roles = array_column(rows('SELECT role FROM ' . t('access_roles') . ' WHERE access_id = ?', [$acc['id']]), 'role');
     return $a = ['cm' => $u, 'access' => $acc, 'roles' => $roles, 'state' => account_state($u, $acc)];
 }
 
-/** 교적 계정이 재정을 쓸 수 있는 종류인가: 사용 중이고, 체험 계정이 아니며, 소그룹 인도자(등급 D)가 아닐 것(최고관리자는 예외) */
-function cm_user_eligible(array $u): bool
+/**
+ * raju-auth 계정의 재정 줄을 찾거나 만들고, 아이디·이름·교인·관리자 표시를 맞춘다.
+ * 처음 들어온 사람은 '신청 대기'(역할 지정 대기)로 만든다. 재정 관리자(책임자)는 바로 '사용'이다.
+ */
+function access_for(array $u, bool $isAdmin): array
 {
-    if ($u['status'] !== '사용' || (int)$u['is_demo'] === 1) return false;
-    if (($u['grade'] ?? '') === 'D' && (int)($u['is_super'] ?? 0) === 0) return false;
-    return true;
+    $row = row('SELECT * FROM ' . t('access') . ' WHERE account_id = ?', [$u['id']]);
+    if (!$row) {
+        $old = row('SELECT * FROM ' . t('access') . ' WHERE login_id = ? AND account_id IS NULL', [$u['login_id']]);
+        if ($old) q('UPDATE ' . t('access') . ' SET account_id = ? WHERE id = ?', [$u['id'], $old['id']]);
+        else q('INSERT IGNORE INTO ' . t('access') . " (account_id, login_id, name, person_id, status, is_admin, reason) VALUES (?,?,?,?,?,?,'')",
+            [$u['id'], $u['login_id'], $u['name'], $u['person_id'], $isAdmin ? '사용' : '신청 대기', $isAdmin ? 1 : 0]);
+        $row = row('SELECT * FROM ' . t('access') . ' WHERE account_id = ?', [$u['id']]);
+    }
+    $status = $row['status'];
+    if ($isAdmin) $status = '사용';
+    elseif ($status === '정지') { // 통합 로그인에서 사용 정지를 풀고 다시 들어온 경우: 역할이 있으면 사용, 없으면 지정 대기
+        $status = val('SELECT 1 FROM ' . t('access_roles') . ' WHERE access_id = ?', [$row['id']]) ? '사용' : '신청 대기';
+    }
+    $new = ['login_id' => $u['login_id'], 'name' => $u['name'], 'person_id' => $u['person_id'], 'status' => $status, 'is_admin' => $isAdmin ? 1 : 0];
+    foreach ($new as $k => $v) {
+        if ((string)$row[$k] !== (string)$v) {
+            q('UPDATE ' . t('access') . ' SET login_id = ?, name = ?, person_id = ?, status = ?, is_admin = ? WHERE id = ?', [...array_values($new), $row['id']]);
+            return array_merge($row, $new);
+        }
+    }
+    return $row;
 }
 
-function account_state(array $u, ?array $acc): string
+function account_state(array $u, array $acc): string
 {
-    if ((int)$u['must_change_password'] === 1) return 'must_change';
-    $isAdmin = $acc && (int)$acc['is_admin'] === 1;
+    $isAdmin = (int)$acc['is_admin'] === 1;
     if (($u['person_id'] === null || $u['person_id'] === '') && !$isAdmin) return 'nolink'; // 결재선·담당자는 교인 단위라 연결이 필요 (재정 관리자는 예외)
-    if (!$acc) return 'none';
     return match ($acc['status']) {
         '사용' => 'active',
         '정지' => 'suspended',
@@ -123,15 +147,30 @@ function account_state(array $u, ?array $acc): string
     };
 }
 
-/** 로그인을 요구한다. 변경 요청이면 CSRF 토큰도 확인한다. 재정 사용 승인(active)까지 필요하면 $needActive. */
+/** 로그인을 요구한다. 변경 요청이면 CSRF 토큰도 확인한다. 재정 사용(active)까지 필요하면 $needActive. */
 function require_account(bool $needActive = true): array
 {
     check_origin();
     $a = current_account();
-    if (!$a) json_fail('unauthorized', '로그인이 필요합니다.', 401);
+    if (!$a) {
+        $f = auth_failure();
+        json_fail(($f['reason'] ?? '') === 'reauth' ? 'reauth' : 'unauthorized', $f['message'] ?? '로그인이 필요합니다.', 401,
+            ['url' => $f['url'] ?? ra()->loginUrl(fm_app_home()), 'reason' => $f['reason'] ?? 'login']);
+    }
     if (is_unsafe_method()) verify_csrf();
-    if ($needActive && $a['state'] !== 'active') json_fail('no_access', '재정 사용이 승인되지 않았습니다.', 403);
+    if ($needActive && $a['state'] !== 'active') json_fail('no_access', '재정 역할이 아직 정해지지 않았습니다.', 403);
     return $a;
+}
+
+/** 통합 로그인(raju-auth) 비밀번호가 맞는지 확인한다. 틀리면 요청을 끝낸다. (결재 서명, 중요한 작업 전 재확인) */
+function require_password(string $pw): void
+{
+    switch (ra()->verifyPassword($_SESSION['raju_auth'] ?? null, $pw)) {
+        case 'ok': return;
+        case 'throttled': json_fail('throttled', '여러 번 틀려서 잠시 막았습니다. 15분 뒤에 다시 시도해 주세요.', 429);
+        case 'login': json_fail('unauthorized', '로그인이 끝났습니다. 다시 로그인해 주세요.', 401, ['url' => ra()->loginUrl(fm_app_home()), 'reason' => 'login']);
+        default: json_fail('invalid_login', '비밀번호가 맞지 않습니다.', 401);
+    }
 }
 
 function is_admin_account(array $a): bool

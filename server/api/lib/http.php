@@ -34,12 +34,13 @@ function json_out(mixed $data = null, int $status = 200): never
     exit;
 }
 
-function json_fail(string $code, string $message, int $status = 400): never
+/** 실패 응답. $extra 는 error 안에 함께 담는다 (예: 로그인할 주소 url) */
+function json_fail(string $code, string $message, int $status = 400, array $extra = []): never
 {
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store');
-    echo json_encode(['ok' => false, 'error' => ['code' => $code, 'message' => $message]], JSON_UNESCAPED_UNICODE);
+    echo json_encode(['ok' => false, 'error' => ['code' => $code, 'message' => $message] + $extra], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
 

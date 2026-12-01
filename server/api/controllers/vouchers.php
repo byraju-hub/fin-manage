@@ -507,16 +507,12 @@ route('POST', '/vouchers/{id}/submit', function (int $id) {
     json_out(null);
 });
 
+/** 결재 서명: 결재·반려할 때마다 통합 로그인 비밀번호를 확인한다 */
 function verify_password(array $a): void
 {
     $pw = (string)(body()['password'] ?? '');
     if ($pw === '' || strlen($pw) > 200) json_fail('invalid', '결재하려면 비밀번호를 입력해 주세요.', 422);
-    $loginId = $a['cm']['login_id'];
-    if (login_throttled($loginId)) json_fail('throttled', '여러 번 틀려서 잠시 막았습니다. 15분 뒤에 다시 시도해 주세요.', 429);
-    if (!password_verify($pw, (string)val('SELECT password_hash FROM ' . cmt('users') . ' WHERE id = ?', [$a['cm']['id']]))) {
-        q('INSERT INTO ' . t('login_attempts') . ' (ip, login_id) VALUES (?, ?)', [client_ip(), $loginId]);
-        json_fail('invalid_login', '비밀번호가 맞지 않습니다.', 401);
-    }
+    require_password($pw);
 }
 
 route('POST', '/vouchers/{id}/approve', function (int $id) {

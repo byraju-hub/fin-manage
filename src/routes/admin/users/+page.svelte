@@ -1,10 +1,11 @@
 <script lang="ts">
-	// 재정 사용 승인 · 역할 · 개인별 헌금 열람 지정 · 열람 기록 (재정 관리자 전용)
+	// 재정 역할 · 개인별 헌금 열람 지정 · 열람 기록 (재정 관리자 전용). 사용 허가·정지·관리자 지정은 통합 로그인(raju-auth)에서 한다.
 	import { onMount } from 'svelte';
 	import { auth } from '#lib/auth.svelte.ts';
 
 	type Item = {
 		id: number;
+		accountId: number | null;
 		loginId: string;
 		name: string;
 		linked: boolean;
@@ -38,7 +39,7 @@
 	let notice = $state('');
 	let busy = $state(false);
 	let editing = $state<number | null>(null);
-	let draft = $state<{ status: string; isAdmin: boolean; roles: string[]; canViewDonors: boolean }>({ status: '', isAdmin: false, roles: [], canViewDonors: false });
+	let draft = $state<{ roles: string[]; canViewDonors: boolean }>({ roles: [], canViewDonors: false });
 
 	const pending = $derived(items.filter((i) => i.status === '신청 대기'));
 	const others = $derived(items.filter((i) => i.status !== '신청 대기'));
@@ -64,10 +65,12 @@
 	}
 	onMount(load);
 
-	function edit(i: Item, approve = false) {
+	function edit(i: Item) {
 		editing = i.id;
-		draft = { status: approve ? '사용' : i.status, isAdmin: i.isAdmin, roles: [...i.roles], canViewDonors: i.canViewDonors };
+		draft = { roles: [...i.roles], canViewDonors: i.canViewDonors };
 	}
+	/** 통합 로그인의 이 사람 계정 화면 (사용 허가·정지·교인 연결) */
+	const accountUrl = (i: Item) => (auth.authHome && i.accountId ? `${auth.authHome}admin/account?id=${i.accountId}` : '');
 	function toggleRole(r: string) {
 		draft.roles = draft.roles.includes(r) ? draft.roles.filter((x) => x !== r) : [...draft.roles, r];
 	}
@@ -77,7 +80,7 @@
 		notice = '';
 		err = '';
 		try {
-			const body: Record<string, unknown> = { status: draft.status, isAdmin: draft.isAdmin, roles: draft.roles };
+			const body: Record<string, unknown> = { roles: draft.roles };
 			// 개인별 헌금 열람은 사람이 직접 바꾼 경우에만 보낸다. (처음 승인할 때의 기본값은 서버가 역할에 따라 정한다.)
 			if (i.status === '사용' || draft.canViewDonors !== i.canViewDonors) body.canViewDonors = donorOk && draft.canViewDonors;
 			await auth.guard(() => auth.api('POST', '/admin/access/' + i.id, body));
@@ -90,24 +93,11 @@
 			busy = false;
 		}
 	}
-	async function reject(i: Item) {
-		if (!confirm(i.name + ' 님의 신청을 거절할까요? (본인이 다시 신청할 수 있어요)')) return;
-		busy = true;
-		try {
-			await auth.guard(() => auth.api('POST', '/admin/access/' + i.id + '/reject', {}));
-			notice = i.name + ' 님의 신청을 거절했어요.';
-			await load();
-		} catch (e) {
-			err = e instanceof Error ? e.message : '처리하지 못했습니다.';
-		} finally {
-			busy = false;
-		}
-	}
 	const tagClass = (s: string) => (s === '사용' ? 'now' : s === '정지' ? '' : 'part');
 </script>
 
 <div class="row page-head">
-	<h1>재정 사용 승인 · 역할</h1>
+	<h1>재정 역할</h1>
 	<span class="sp"></span>
 	<div class="row">
 		<button class="ghost sm" class:on={tab === 'users'} type="button" onclick={() => (tab = 'users')}>사용자</button>
@@ -115,21 +105,22 @@
 	</div>
 </div>
 
+<p class="muted fs-s">재정 사용 허가·정지·재정 관리자(책임자) 지정과 교적 교인 연결은 {#if auth.authHome}<a href={auth.authHome + 'admin/accounts'}>통합 로그인 관리 화면</a>{:else}통합 로그인 관리 화면{/if}에서 합니다. 허가를 받은 사람이 처음 들어오면 여기 '역할 대기'에 나타납니다.</p>
 {#if err}<div class="warn">{err}</div>{/if}
 {#if notice}<div class="note">{notice}</div>{/if}
 
 {#if tab === 'users'}
 	{#if pending.length}
 		<div class="card">
-			<div class="card-head"><h2>승인 대기 <span class="tag part">{pending.length}</span></h2><span class="sub">교적 계정으로 신청한 분</span></div>
+			<div class="card-head"><h2>역할 대기 <span class="tag part">{pending.length}</span></h2><span class="sub">처음 들어와 역할을 기다리는 분</span></div>
 			{#each pending as i (i.id)}
 				<div class="pcard" style="margin-bottom:.5rem;flex-wrap:wrap">
 					<span class="avatar">{i.name.slice(0, 1)}</span>
-					<div class="grow"><b>{i.name}</b> <small>{i.loginId} · {i.requestedAt} 신청</small><small>{i.reason || '(사유 없음)'}</small></div>
+					<div class="grow"><b>{i.name}</b> <small>{i.loginId} · {i.requestedAt} 처음 들어옴</small>{#if i.reason}<small>{i.reason}</small>{/if}</div>
 					{#if !i.linked}<span class="tag part">교인 연결 안 됨</span>{/if}
 					{#if editing !== i.id}
-						<button class="sm" type="button" disabled={!i.linked} onclick={() => edit(i, true)}>승인하기</button>
-						<button class="ghost sm" type="button" disabled={busy} onclick={() => reject(i)}>거절</button>
+						<button class="sm" type="button" disabled={!i.linked} onclick={() => edit(i)}>역할 정하기</button>
+						{#if accountUrl(i)}<a class="btn ghost sm" href={accountUrl(i)}>통합 로그인에서 보기</a>{/if}
 					{/if}
 				</div>
 				{#if editing === i.id}
@@ -140,7 +131,7 @@
 	{/if}
 
 	<div class="card">
-		<div class="card-head"><h2>사용자</h2><span class="sub">재정 사용이 승인된 교적 계정</span></div>
+		<div class="card-head"><h2>사용자</h2><span class="sub">재정을 쓰는 사람 (정지: 통합 로그인에서 허가가 없어진 사람)</span></div>
 		{#each others as i (i.id)}
 			<div class="pcard" style="margin-bottom:.5rem;flex-wrap:wrap">
 				<span class="avatar">{i.name.slice(0, 1)}</span>
@@ -150,13 +141,14 @@
 					{#each i.roles as r}<span class="sc {r === '담임목사' ? 'pastor' : ''}">{r}</span>{/each}
 					<small>{i.loginId}{i.lastLoginAt ? ' · 마지막 접속 ' + i.lastLoginAt : ''}{i.canViewDonors ? ' · 개인별 헌금 열람 가능' : ''}</small>
 				</div>
-				{#if editing !== i.id}<button class="ghost sm" type="button" onclick={() => edit(i)}>설정</button>{/if}
+				{#if editing !== i.id && i.status !== '정지'}<button class="ghost sm" type="button" onclick={() => edit(i)}>설정</button>{/if}
+				{#if accountUrl(i)}<a class="btn ghost sm" href={accountUrl(i)}>통합 로그인</a>{/if}
 			</div>
 			{#if editing === i.id}
 				{@render editor(i)}
 			{/if}
 		{:else}
-			<p class="muted">아직 승인된 사용자가 없어요.</p>
+			<p class="muted">아직 사용자가 없어요.</p>
 		{/each}
 	</div>
 
@@ -165,7 +157,7 @@
 		<div class="scroll-x">
 			<table class="sm">
 				<tbody>
-					<tr><td><span class="sc">재정 관리자</span></td><td>재정 사용 승인, 역할 지정, 설정. 재정 업무는 아래 역할을 따로 받아야 합니다.</td></tr>
+					<tr><td><span class="sc">재정 관리자</span></td><td>통합 로그인의 재정 책임자·최고관리자. 역할 지정, 설정. 재정 업무는 아래 역할을 따로 받아야 합니다.</td></tr>
 					{#each Object.entries(ROLE_HELP) as [r, h]}
 						<tr><td><span class="sc {r === '담임목사' ? 'pastor' : ''}">{r}</span></td><td>{h}</td></tr>
 					{/each}
@@ -196,18 +188,6 @@
 
 {#snippet editor(i: Item)}
 	<div class="card" style="background:var(--primary-50);margin:.2rem 0 .8rem">
-		<div class="role-row" style="grid-template-columns:6rem 1fr">
-			<label for="st{i.id}">상태</label>
-			<div>
-				<select id="st{i.id}" bind:value={draft.status} style="width:auto">
-					<option>신청 대기</option><option>사용</option><option>정지</option>
-				</select>
-			</div>
-		</div>
-		<div class="role-row" style="grid-template-columns:6rem 1fr">
-			<label for="ad{i.id}">재정 관리자</label>
-			<div class="row"><label class="switch"><input id="ad{i.id}" type="checkbox" bind:checked={draft.isAdmin} /><i></i></label><span class="fs-s muted">승인·역할·설정을 맡습니다</span></div>
-		</div>
 		<div class="role-row" style="grid-template-columns:6rem 1fr">
 			<span style="font-weight:800;padding-top:.5rem">역할</span>
 			<div>

@@ -1,5 +1,5 @@
 <script lang="ts">
-	// 화면 공통 틀: 로그인(교적 계정), 재정 사용 신청·승인 대기 안내, 상단 메뉴, 휴대폰 아래 메뉴
+	// 화면 공통 틀: 역할 지정 대기·교인 연결 안내, 상단 메뉴, 휴대폰 아래 메뉴. 로그인은 통합 로그인(raju-auth)이 맡는다.
 	import './app.css';
 	import './fm.css';
 	import { onMount } from 'svelte';
@@ -11,13 +11,8 @@
 
 	let { children } = $props();
 
-	// 30분 동안 쓰지 않으면 로그아웃 (서버 세션도 같은 시간에 끝남)
-	const IDLE_MS = 30 * 60 * 1000;
-	let lf = $state({ loginId: '', password: '' });
-	let reason = $state('');
-	let busy = $state(false);
+	// 로그인이 안 되어 있으면 통합 로그인으로 보낸다. 30분 동안 쓰지 않으면 다시 묻는 것도 통합 로그인이 맡는다.
 	let msg = $state('');
-	let last = Date.now();
 	let menuOpen = $state(false);
 	let dlPurpose = $state('');
 	let dlNote = $state('');
@@ -78,7 +73,7 @@
 		]);
 		// 설정: 관리자 일 (사용자·교회 정보·자료 가져오기·백업)
 		add('설정', [
-			(isAdmin || demo) && { to: '/admin/users', label: '재정 사용 승인', hint: '신청 승인·역할·열람 지정' },
+			(isAdmin || demo) && { to: '/admin/users', label: '재정 역할', hint: '역할·개인별 헌금 열람' },
 			(isAdmin || demo) && { to: '/admin/church', label: '교회 정보·영수증·보안', hint: '고유번호·직인·서식·주민번호 방식' },
 			isStaff && { to: '/import', label: '기존 자료 가져오기', hint: '엑셀 헌금 내역·예산' },
 			(isAdmin || demo) && { to: '/admin/backup', label: '백업·샘플 자료', hint: '내려받기·되살리기·샘플' }
@@ -105,50 +100,17 @@
 	const roleLabel = $derived(demo ? '체험' : me?.access?.isAdmin ? '재정 관리자' : (me?.access?.roles[0] ?? ''));
 
 	onMount(() => {
-		auth.init().then(async () => {
-			// 교적의 '재정 열기'로 들어온 경우: 주소의 입장권으로 로그인하고 첫 화면으로
-			if (stripBase(location.pathname) === '/sso') {
-				const w = window as unknown as { __fmTicket?: string };
-				const t = w.__fmTicket ?? '';
-				delete w.__fmTicket; // 메모리에서도 바로 지운다
-				try {
-					if (!t) throw new Error('입장권이 없어요. 교적에서 \'재정 열기\'를 다시 눌러 주세요.');
-					await auth.ssoLogin(t);
-				} catch (e) {
-					// 거절되면 안내와 함께 로그인 창이 그대로 보인다 (입장권 값은 어디에도 남기지 않는다)
-					msg = errMsg(e, '교적에서 열지 못했습니다. 아이디·비밀번호로 로그인해 주세요.');
-				}
-				goto(hrefTo('/'), { replaceState: true });
-			}
-			// 체험 주소(/demo): 로그인 창에 안내된 체험 계정(demo/1234)으로 바로 들어간다. 이미 로그인했으면 그대로 첫 화면.
-			if (stripBase(location.pathname) === '/demo') {
-				if (!auth.me) {
-					try {
-						await auth.login('demo', '1234');
-						last = Date.now();
-					} catch (e) {
-						msg = errMsg(e, '체험 계정으로 들어가지 못했습니다.');
-					}
-				}
-				goto(hrefTo('/'), { replaceState: true });
-			}
+		auth.init().then(() => {
+			if (auth.notInstalled || auth.netError) return;
+			const isDemoAddr = stripBase(location.pathname) === '/demo'; // 체험 주소: 통합 로그인의 체험 안내로
+			if (!auth.me && stripBase(location.pathname) !== '/privacy') auth.goLogin(auth.loginUrl, isDemoAddr);
+			else if (isDemoAddr) goto(hrefTo('/'), { replaceState: true });
 		});
-		const touch = () => (last = Date.now());
 		const outside = (e: MouseEvent) => {
 			if (!(e.target as HTMLElement).closest?.('.perm')) userOpen = false;
 		};
-		window.addEventListener('click', touch);
 		window.addEventListener('click', outside);
-		window.addEventListener('keydown', touch);
-		const t = setInterval(() => {
-			if (auth.me && Date.now() - last > IDLE_MS) logout();
-		}, 30000);
-		return () => {
-			window.removeEventListener('click', touch);
-			window.removeEventListener('click', outside);
-			window.removeEventListener('keydown', touch);
-			clearInterval(t);
-		};
+		return () => window.removeEventListener('click', outside);
 	});
 
 	// 화면을 옮기면 모바일 메뉴를 닫음
@@ -162,36 +124,6 @@
 	async function logout() {
 		userOpen = false;
 		await auth.logout();
-		lf = { loginId: '', password: '' };
-		msg = '';
-		goto(hrefTo('/'));
-	}
-	async function doLogin(e: SubmitEvent) {
-		e.preventDefault();
-		msg = '';
-		busy = true;
-		try {
-			await auth.login(lf.loginId.trim(), lf.password);
-			last = Date.now();
-			lf = { loginId: '', password: '' };
-		} catch (err) {
-			msg = errMsg(err, '로그인하지 못했습니다.');
-			lf.password = '';
-		} finally {
-			busy = false;
-		}
-	}
-	async function doRequest(e: SubmitEvent) {
-		e.preventDefault();
-		msg = '';
-		busy = true;
-		try {
-			await auth.requestAccess(reason.trim());
-		} catch (err) {
-			msg = errMsg(err, '신청을 보내지 못했습니다.');
-		} finally {
-			busy = false;
-		}
 	}
 	async function recheck() {
 		msg = '';
@@ -258,7 +190,8 @@
 							{#if userOpen}
 								<div class="perm-panel">
 									<b>{me?.user.name}</b> <span class="tag">{roleLabel}</span>
-									<p class="muted">교적 관리와 같은 계정입니다. 비밀번호는 교적 관리에서 바꿉니다. 재정 권한은 재정 관리자가 정합니다.</p>
+									<p class="muted">계정은 통합 로그인으로 교회의 다른 프로그램과 함께 씁니다. 재정 역할은 재정 관리자가 정합니다.</p>
+									{#if auth.authHome}<p style="display:flex;gap:.4rem;flex-wrap:wrap"><a class="btn ghost sm" href={auth.authHome + 'me'}>내 정보 · 다른 프로그램</a><a class="btn ghost sm" href={auth.passwordUrl}>비밀번호 바꾸기</a></p>{/if}
 								</div>
 							{/if}
 						</div>
@@ -289,45 +222,19 @@
 			<div class="card lock">
 				<img src={hrefTo('/logo.png')} alt="" width="64" height="64" style="display:block;margin:0 auto .8rem;border-radius:18px;box-shadow:0 6px 18px rgba(43,62,149,.25)" />
 				<h2 class="brand-font">{auth.church || '교회'} 재정 관리</h2>
-				<form onsubmit={doLogin}>
-					<input bind:value={lf.loginId} placeholder="아이디" autocomplete="username" autocapitalize="off" required style="margin:.25rem 0" />
-					<input type="password" bind:value={lf.password} placeholder="비밀번호" autocomplete="current-password" required style="margin:.25rem 0" />
-					{#if msg}<p style="color:#a83c10;font-size:.88rem;margin:.5rem 0">{msg}</p>{/if}
-					<button type="submit" style="width:100%;margin-top:.5rem" disabled={busy}>로그인</button>
-				</form>
-				{#if auth.demoAvailable}<p class="fs-s" style="margin:.9rem 0 0;padding:.55rem .8rem;border-radius:10px;background:var(--primary-50)"><b>체험해 보기</b> · 아이디 <b>demo</b> / 비밀번호 <b>1234</b> <span class="muted">(보기만 할 수 있어요)</span></p>{/if}
-					<p class="muted fs-s" style="margin-top:1rem">교적 관리와 <b>같은 아이디·비밀번호</b>로 로그인합니다.<br />재정 사용을 승인받은 분만 들어갈 수 있고,<br />개인별 헌금 열람과 결재는 모두 기록에 남습니다.</p>
-			</div>
-		{:else if me.state === 'must_change'}
-			<div class="card lock">
-				<h2>비밀번호를 먼저 바꿔 주세요</h2>
-				<p class="muted">임시 비밀번호로 로그인했어요. 교적 관리에서 나만 아는 비밀번호로 바꾼 뒤 다시 로그인해 주세요.</p>
-				<p><button type="button" class="ghost" onclick={logout}>로그아웃</button></p>
+				<p class="muted">통합 로그인 화면으로 가는 중…</p>
 			</div>
 		{:else if me.state === 'nolink'}
 			<div class="card lock">
 				<h2>교인과 연결되어 있지 않아요</h2>
-				<div class="warn" style="text-align:left;font-size:.88rem">이 계정은 교적에서 아직 <b>교인과 연결</b>되지 않았습니다. 재정은 결재·담당자를 교인 단위로 관리하므로, 교적 관리자에게 "내 계정을 교인과 연결해 주세요"라고 요청해 주세요.</div>
+				<div class="warn" style="text-align:left;font-size:.88rem">이 계정은 아직 <b>교적의 교인과 연결</b>되지 않았습니다. 재정은 결재·담당자를 교인 단위로 관리하므로, 담당자에게 "통합 로그인에서 내 계정을 교적 교인과 연결해 주세요"라고 요청해 주세요.</div>
 				<p><button type="button" class="ghost" onclick={logout}>로그아웃</button></p>
-			</div>
-		{:else if me.state === 'none'}
-			<div class="card lock">
-				<h2>재정 사용 신청</h2>
-				<p class="muted fs-s">교적 계정으로 로그인했지만 아직 재정 사용을 신청하지 않았어요.</p>
-				<div class="who"><span class="avatar">{me.user.name.slice(0, 1)}</span><div style="flex:1"><b>{me.user.name}</b> <span class="tag now">교인 연결됨</span><br /><small class="muted">교적 아이디 {me.user.loginId}</small></div></div>
-				<form onsubmit={doRequest} style="text-align:left">
-					<label class="fs-s muted" style="font-weight:600" for="reason">어떤 일로 쓰시나요? (재정 관리자가 승인할 때 참고합니다)</label>
-					<textarea id="reason" rows="3" bind:value={reason} maxlength="255" placeholder="예: 유치부 회계 · 지출결의서 작성" style="margin:.3rem 0 .6rem"></textarea>
-					{#if msg}<p style="color:#a83c10;font-size:.88rem;margin:.3rem 0">{msg}</p>{/if}
-					<button type="submit" style="width:100%" disabled={busy}>재정 사용 신청</button>
-				</form>
-				<p><button type="button" class="ghost sm" onclick={logout}>로그아웃</button></p>
 			</div>
 		{:else if me.state === 'pending'}
 			<div class="card lock">
-				<h2>승인을 기다리고 있어요</h2>
-				<div class="who"><span class="avatar">{me.user.name.slice(0, 1)}</span><div style="flex:1"><b>{me.user.name}</b> <span class="tag part">승인 대기</span><br /><small class="muted">{me.access?.requestedAt} 신청</small></div></div>
-				<p class="muted fs-s">재정 관리자가 승인하고 역할을 정하면 바로 쓸 수 있어요.<br />승인되면 아래 버튼으로 다시 확인해 주세요.</p>
+				<h2>재정 역할을 기다리고 있어요</h2>
+				<div class="who"><span class="avatar">{me.user.name.slice(0, 1)}</span><div style="flex:1"><b>{me.user.name}</b> <span class="tag part">역할 대기</span><br /><small class="muted">아이디 {me.user.loginId}</small></div></div>
+				<p class="muted fs-s">재정 관리자가 <b>설정 › 재정 역할</b>에서 역할을 정하면 바로 쓸 수 있어요.<br />정해지면 아래 버튼으로 다시 확인해 주세요.</p>
 				{#if msg}<p style="color:#a83c10;font-size:.88rem">{msg}</p>{/if}
 				<div class="linkrow"><button type="button" onclick={recheck}>다시 확인</button><button class="ghost" type="button" onclick={logout}>로그아웃</button></div>
 			</div>
@@ -357,7 +264,7 @@
 	<div class="modal-bg" class:open={auth.reconfirmOpen}>
 		<form class="modal" onsubmit={doReconfirm}>
 			<h3>비밀번호 확인</h3>
-			<p class="muted fs-s">중요한 작업이라 교적 비밀번호를 한 번 더 확인합니다. (10분 동안 유효)</p>
+			<p class="muted fs-s">중요한 작업이라 통합 로그인 비밀번호를 한 번 더 확인합니다. (10분 동안 유효)</p>
 			<input type="password" bind:value={rcPw} placeholder="비밀번호" autocomplete="current-password" required />
 			{#if rcMsg}<p style="color:#a83c10;font-size:.88rem;margin:.5rem 0 0">{rcMsg}</p>{/if}
 			<div class="row">

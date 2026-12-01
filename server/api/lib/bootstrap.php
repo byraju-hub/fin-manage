@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 // fin-manage API 공통 시작 파일. 모든 요청이 api/index.php 를 거쳐 여기로 온다.
 
-const FM_VERSION = '0.2.0';
+const FM_VERSION = '0.3.0';
 /** 개인정보 처리방침 판(시행일). 방침 화면의 개정 이력 맨 위 날짜와 같아야 한다. */
 const FM_POLICY_VERSION = '2026-11-25';
 define('FM_API_DIR', dirname(__DIR__));
@@ -22,6 +22,7 @@ require_once __DIR__ . '/demo.php';
 require __DIR__ . '/router.php';
 require __DIR__ . '/util.php';
 require __DIR__ . '/cmlink.php';
+require __DIR__ . '/rajuauth.php';
 require __DIR__ . '/auth.php';
 
 /** 설치 때 만들어지는 설정(DB 접속 정보 등). 설치 전이면 null. */

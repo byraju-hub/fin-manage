@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-// 재정 체험 모드: 교적의 체험 계정(cm_users.is_demo = 1)으로 로그인하면 별도 표(fmd_*)의 가짜 자료만 보여 주고 보기만 할 수 있다.
+// 재정 체험 모드: 통합 로그인(raju-auth)의 체험 계정으로 들어오면 별도 표(fmd_*)의 가짜 자료만 보여 주고 보기만 할 수 있다.
 //  - 실제 재정 표(fm_*)와 교적의 교인(cm_people)은 체험 모드에서 읽지 않는다. 모든 질의가 t() 를 거치므로 접두어만 fmd_ 로 바뀐다.
 //  - 가짜 자료는 처음 체험 로그인할 때 만들고, 7일이 지나면 '최근 8주'가 어긋나지 않게 다시 만든다.
 //  - 보기 외의 요청과 민감한 화면은 index.php 의 demo_guard() 가 막는다.
@@ -22,24 +22,13 @@ function fm_demo_prefix(): string
     return rtrim((string)(fm_config()['prefix'] ?? 'fm_'), '_') . 'd_';
 }
 
-/** 교적에 켜져 있는 체험 계정이 있는가 (없으면 로그인 창의 체험 안내를 숨긴다) */
-function demo_available(): bool
-{
-    try {
-        return (int)val('SELECT COUNT(*) FROM ' . cmt('users') . " WHERE is_demo = 1 AND status = '사용'") > 0;
-    } catch (Throwable) {
-        return false;
-    }
-}
-
-/** 체험 사용자의 계정 정보(교적 계정 + 가짜 재정 권한). 교인과 연결하지 않고(person_id 없음) 최고관리자 권한도 주지 않는다. */
+/** 체험 사용자의 계정 정보(체험 계정 + 가짜 재정 권한). 교인과 연결하지 않고(person_id 없음) 관리자 권한도 주지 않는다. */
 function demo_account(array $u): array
 {
     $u['person_id'] = null;
-    $u['is_super'] = 0;
     return [
         'cm' => $u,
-        'access' => ['id' => 1, 'cm_user_id' => (int)$u['id'], 'login_id' => $u['login_id'], 'name' => '체험 사용자', 'person_id' => null, 'status' => '사용', 'is_admin' => 0, 'can_view_donors' => 1, 'reason' => '', 'requested_at' => date('Y-m-d H:i:s')],
+        'access' => ['id' => 1, 'login_id' => $u['login_id'], 'name' => '체험 사용자', 'person_id' => null, 'status' => '사용', 'is_admin' => 0, 'can_view_donors' => 1, 'reason' => '', 'requested_at' => date('Y-m-d H:i:s')],
         'roles' => FM_DEMO_ROLES,
         'state' => 'active',
         'demo' => true,
@@ -147,11 +136,11 @@ function demo_seed(): void
         ('일반', '소액', 0, 100000, '[{\"role\":\"부서장\",\"mode\":\"결재\"},{\"role\":\"위원장\",\"mode\":\"결재\"},{\"role\":\"재정위원장\",\"mode\":\"확인\"}]', '{\"over_budget\":\"담임목사\"}', 1),
         ('일반', '일반', 100001, 500000, '[{\"role\":\"부서장\",\"mode\":\"결재\"},{\"role\":\"위원장\",\"mode\":\"결재\"},{\"role\":\"재정위원장\",\"mode\":\"결재\"}]', '{\"over_budget\":\"담임목사\"}', 2),
         ('일반', '고액', 500001, NULL, '[{\"role\":\"부서장\",\"mode\":\"결재\"},{\"role\":\"위원장\",\"mode\":\"결재\"},{\"role\":\"재정위원장\",\"mode\":\"결재\"},{\"role\":\"담임목사\",\"mode\":\"결재\"}]', '{}', 3)");
-    q('INSERT INTO `' . $p . "access` (id, cm_user_id, login_id, name, status, is_admin) VALUES (1, 0, 'demo', '체험 사용자', '사용', 0)");
-    // 설정 › 재정 사용 승인 화면 구경용 가짜 사용자(실제 계정·교인과 무관)
+    q('INSERT INTO `' . $p . "access` (id, login_id, name, status, is_admin) VALUES (1, 'demo', '체험 사용자', '사용', 0)");
+    // 설정 › 재정 역할 화면 구경용 가짜 사용자(실제 계정·교인과 무관)
     $fake = [[2, '가온', '체험 재정 담당', '사용', 0, ['재정 담당']], [3, '나래', '체험 재정위원장', '사용', 0, ['재정위원장']], [4, '다솜', '체험 감사', '사용', 0, ['감사']], [5, '라온', '체험 신청자', '신청 대기', 0, []]];
     foreach ($fake as [$id, $login, $name, $status, $adm, $roles]) {
-        q('INSERT INTO `' . $p . 'access` (id, cm_user_id, login_id, name, status, is_admin, reason) VALUES (?,?,?,?,?,?,?)', [$id, 900000 + $id, 'demo_' . $login, $name, $status, $adm, $status === '신청 대기' ? '체험용 신청입니다' : '']);
+        q('INSERT INTO `' . $p . 'access` (id, login_id, name, status, is_admin, reason) VALUES (?,?,?,?,?,?)', [$id, 'demo_' . $login, $name, $status, $adm, $status === '신청 대기' ? '체험용 대기 계정입니다' : '']);
         foreach ($roles as $r) q('INSERT INTO `' . $p . 'access_roles` (access_id, role) VALUES (?,?)', [$id, $r]);
     }
     q('INSERT INTO `' . $p . 'fiscal_years` (year, start_date, end_date, status, budget_confirmed_on) VALUES (?,?,?,?,?)', [$year, "$year-01-01", "$year-12-31", '진행', "$year-01-05"]);
